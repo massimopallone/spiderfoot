@@ -72,6 +72,20 @@ def main() -> None:
         '_socks5pwd': '',
     }
 
+    # Patch: Leggi variabili d'ambiente per configurazione DB
+    db_env_map = {
+        'SPIDERFOOT_DB_TYPE': 'db_type',
+        'SPIDERFOOT_DB_HOST': 'db_host',
+        'SPIDERFOOT_DB_PORT': 'db_port',
+        'SPIDERFOOT_DB_USER': 'db_user',
+        'SPIDERFOOT_DB_PASSWORD': 'db_password',
+        'SPIDERFOOT_DB_NAME': 'db_name',
+    }
+    for env_var, opt_key in db_env_map.items():
+        val = os.environ.get(env_var)
+        if val:
+            sfConfig[opt_key] = val
+
     sfOptdescs = {
         '_debug': "Enable debugging?",
         '_maxthreads': "Max number of modules to run concurrently",

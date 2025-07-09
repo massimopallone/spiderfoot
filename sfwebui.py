@@ -252,18 +252,18 @@ class SpiderFootWebUi:
             value = "%"
             regex = ""
 
-        dbh = SpiderFootDb(self.config)
-        criteria = {
-            'scan_id': id or '',
-            'type': eventType or '',
-            'value': value or '',
-            'regex': regex or '',
-        }
+        with SpiderFootDb(self.config) as dbh:
+            criteria = {
+                'scan_id': id or '',
+                'type': eventType or '',
+                'value': value or '',
+                'regex': regex or '',
+            }
 
-        try:
-            data = dbh.search(criteria)
-        except Exception:
-            return retdata
+            try:
+                data = dbh.search(criteria)
+            except Exception:
+                return retdata
 
         for row in data:
             lastseen = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0]))
@@ -339,12 +339,11 @@ class SpiderFootWebUi:
         Returns:
             bytes: scan logs in CSV format
         """
-        dbh = SpiderFootDb(self.config)
-
-        try:
-            data = dbh.scanLogs(id, None, None, True)
-        except Exception:
-            return self.error("Scan ID not found.")
+        with SpiderFootDb(self.config) as dbh:
+            try:
+                data = dbh.scanLogs(id, None, None, True)
+            except Exception:
+                return self.error("Scan ID not found.")
 
         if not data:
             return self.error("Scan ID not found.")
@@ -378,18 +377,17 @@ class SpiderFootWebUi:
         Returns:
             str: results in CSV or Excel format
         """
-        dbh = SpiderFootDb(self.config)
+        with SpiderFootDb(self.config) as dbh:
+            try:
+                scaninfo = dbh.scanInstanceGet(id)
+                scan_name = scaninfo[0]
+            except Exception:
+                return json.dumps(["ERROR", "Could not retrieve info for scan."]).encode('utf-8')
 
-        try:
-            scaninfo = dbh.scanInstanceGet(id)
-            scan_name = scaninfo[0]
-        except Exception:
-            return json.dumps(["ERROR", "Could not retrieve info for scan."]).encode('utf-8')
-
-        try:
-            correlations = dbh.scanCorrelationList(id)
-        except Exception:
-            return json.dumps(["ERROR", "Could not retrieve correlations for scan."]).encode('utf-8')
+            try:
+                correlations = dbh.scanCorrelationList(id)
+            except Exception:
+                return json.dumps(["ERROR", "Could not retrieve correlations for scan."]).encode('utf-8')
 
         headings = ["Rule Name", "Correlation", "Risk", "Description"]
 
@@ -449,8 +447,8 @@ class SpiderFootWebUi:
         Returns:
             str: results in CSV or Excel format
         """
-        dbh = SpiderFootDb(self.config)
-        data = dbh.scanResultEvent(id, type)
+        with SpiderFootDb(self.config) as dbh:
+            data = dbh.scanResultEvent(id, type)
 
         if filetype.lower() in ["xlsx", "excel"]:
             rows = []
@@ -499,17 +497,17 @@ class SpiderFootWebUi:
         Returns:
             str: results in CSV or Excel format
         """
-        dbh = SpiderFootDb(self.config)
-        scaninfo = dict()
-        data = list()
-        scan_name = ""
+        with SpiderFootDb(self.config) as dbh:
+            scaninfo = dict()
+            data = list()
+            scan_name = ""
 
-        for id in ids.split(','):
-            scaninfo[id] = dbh.scanInstanceGet(id)
-            if scaninfo[id] is None:
-                continue
-            scan_name = scaninfo[id][0]
-            data = data + dbh.scanResultEvent(id)
+            for id in ids.split(','):
+                scaninfo[id] = dbh.scanInstanceGet(id)
+                if scaninfo[id] is None:
+                    continue
+                scan_name = scaninfo[id][0]
+                data = data + dbh.scanResultEvent(id)
 
         if not data:
             return None
@@ -617,39 +615,39 @@ class SpiderFootWebUi:
         Returns:
             str: results in JSON format
         """
-        dbh = SpiderFootDb(self.config)
-        scaninfo = list()
-        scan_name = ""
+        with SpiderFootDb(self.config) as dbh:
+            scaninfo = list()
+            scan_name = ""
 
-        for id in ids.split(','):
-            scan = dbh.scanInstanceGet(id)
+            for id in ids.split(','):
+                scan = dbh.scanInstanceGet(id)
 
-            if scan is None:
-                continue
-
-            scan_name = scan[0]
-
-            for row in dbh.scanResultEvent(id):
-                lastseen = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0]))
-                event_data = str(row[1]).replace("<SFURL>", "").replace("</SFURL>", "")
-                source_data = str(row[2])
-                source_module = str(row[3])
-                event_type = row[4]
-                false_positive = row[13]
-
-                if event_type == "ROOT":
+                if scan is None:
                     continue
 
-                scaninfo.append({
-                    "data": event_data,
-                    "event_type": event_type,
-                    "module": source_module,
-                    "source_data": source_data,
-                    "false_positive": false_positive,
-                    "last_seen": lastseen,
-                    "scan_name": scan_name,
-                    "scan_target": scan[1]
-                })
+                scan_name = scan[0]
+
+                for row in dbh.scanResultEvent(id):
+                    lastseen = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0]))
+                    event_data = str(row[1]).replace("<SFURL>", "").replace("</SFURL>", "")
+                    source_data = str(row[2])
+                    source_module = str(row[3])
+                    event_type = row[4]
+                    false_positive = row[13]
+
+                    if event_type == "ROOT":
+                        continue
+
+                    scaninfo.append({
+                        "data": event_data,
+                        "event_type": event_type,
+                        "module": source_module,
+                        "source_data": source_data,
+                        "false_positive": false_positive,
+                        "last_seen": lastseen,
+                        "scan_name": scan_name,
+                        "scan_target": scan[1]
+                    })
 
         if len(ids.split(',')) > 1 or scan_name == "":
             fname = "SpiderFoot.json"
@@ -675,9 +673,9 @@ class SpiderFootWebUi:
         if not id:
             return None
 
-        dbh = SpiderFootDb(self.config)
-        data = dbh.scanResultEvent(id, filterFp=True)
-        scan = dbh.scanInstanceGet(id)
+        with SpiderFootDb(self.config) as dbh:
+            data = dbh.scanResultEvent(id, filterFp=True)
+            scan = dbh.scanInstanceGet(id)
 
         if not scan:
             return None
@@ -710,21 +708,21 @@ class SpiderFootWebUi:
         Returns:
             str: GEXF data
         """
-        dbh = SpiderFootDb(self.config)
-        data = list()
-        roots = list()
-        scan_name = ""
+        with SpiderFootDb(self.config) as dbh:
+            data = list()
+            roots = list()
+            scan_name = ""
 
-        if not ids:
-            return None
+            if not ids:
+                return None
 
-        for id in ids.split(','):
-            scan = dbh.scanInstanceGet(id)
-            if not scan:
-                continue
-            data = data + dbh.scanResultEvent(id, filterFp=True)
-            roots.append(scan[1])
-            scan_name = scan[0]
+            for id in ids.split(','):
+                scan = dbh.scanInstanceGet(id)
+                if not scan:
+                    continue
+                data = data + dbh.scanResultEvent(id, filterFp=True)
+                roots.append(scan[1])
+                scan_name = scan[0]
 
         if not data:
             return None
@@ -754,40 +752,40 @@ class SpiderFootWebUi:
         Returns:
             dict: scan options for the specified scan
         """
-        dbh = SpiderFootDb(self.config)
-        ret = dict()
+        with SpiderFootDb(self.config) as dbh:
+            ret = dict()
 
-        meta = dbh.scanInstanceGet(id)
-        if not meta:
-            return ret
+            meta = dbh.scanInstanceGet(id)
+            if not meta:
+                return ret
 
-        if meta[3] != 0:
-            started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(meta[3]))
-        else:
-            started = "Not yet"
-
-        if meta[4] != 0:
-            finished = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(meta[4]))
-        else:
-            finished = "Not yet"
-
-        ret['meta'] = [meta[0], meta[1], meta[2], started, finished, meta[5]]
-        ret['config'] = dbh.scanConfigGet(id)
-        ret['configdesc'] = dict()
-        for key in list(ret['config'].keys()):
-            if ':' not in key:
-                globaloptdescs = self.config['__globaloptdescs__']
-                if globaloptdescs:
-                    ret['configdesc'][key] = globaloptdescs.get(key, f"{key} (legacy)")
+            if meta[3] != 0:
+                started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(meta[3]))
             else:
-                [modName, modOpt] = key.split(':')
-                if modName not in list(self.config['__modules__'].keys()):
-                    continue
+                started = "Not yet"
 
-                if modOpt not in list(self.config['__modules__'][modName]['optdescs'].keys()):
-                    continue
+            if meta[4] != 0:
+                finished = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(meta[4]))
+            else:
+                finished = "Not yet"
 
-                ret['configdesc'][key] = self.config['__modules__'][modName]['optdescs'][modOpt]
+            ret['meta'] = [meta[0], meta[1], meta[2], started, finished, meta[5]]
+            ret['config'] = dbh.scanConfigGet(id)
+            ret['configdesc'] = dict()
+            for key in list(ret['config'].keys()):
+                if ':' not in key:
+                    globaloptdescs = self.config['__globaloptdescs__']
+                    if globaloptdescs:
+                        ret['configdesc'][key] = globaloptdescs.get(key, f"{key} (legacy)")
+                else:
+                    [modName, modOpt] = key.split(':')
+                    if modName not in list(self.config['__modules__'].keys()):
+                        continue
+
+                    if modOpt not in list(self.config['__modules__'][modName]['optdescs'].keys()):
+                        continue
+
+                    ret['configdesc'][key] = self.config['__modules__'][modName]['optdescs'][modOpt]
 
         return ret
 
@@ -1200,8 +1198,8 @@ class SpiderFootWebUi:
             bool: success
         """
         try:
-            dbh = SpiderFootDb(self.config)
-            dbh.configClear()  # Clear it in the DB
+            with SpiderFootDb(self.config) as dbh:
+                dbh.configClear()  # Clear it in the DB
             self.config = deepcopy(self.defaultConfig)  # Clear in memory
         except Exception:
             return False
@@ -1222,47 +1220,46 @@ class SpiderFootWebUi:
         """
         cherrypy.response.headers['Content-Type'] = "application/json; charset=utf-8"
 
-        dbh = SpiderFootDb(self.config)
+        with SpiderFootDb(self.config) as dbh:
+            if fp not in ["0", "1"]:
+                return json.dumps(["ERROR", "No FP flag set or not set correctly."]).encode('utf-8')
 
-        if fp not in ["0", "1"]:
-            return json.dumps(["ERROR", "No FP flag set or not set correctly."]).encode('utf-8')
+            try:
+                ids = json.loads(resultids)
+            except Exception:
+                return json.dumps(["ERROR", "No IDs supplied."]).encode('utf-8')
 
-        try:
-            ids = json.loads(resultids)
-        except Exception:
-            return json.dumps(["ERROR", "No IDs supplied."]).encode('utf-8')
+            # Cannot set FPs if a scan is not completed
+            status = dbh.scanInstanceGet(id)
+            if not status:
+                return self.error(f"Invalid scan ID: {id}")
 
-        # Cannot set FPs if a scan is not completed
-        status = dbh.scanInstanceGet(id)
-        if not status:
-            return self.error(f"Invalid scan ID: {id}")
+            if status[5] not in ["ABORTED", "FINISHED", "ERROR-FAILED"]:
+                return json.dumps([
+                    "WARNING",
+                    "Scan must be in a finished state when setting False Positives."
+                ]).encode('utf-8')
 
-        if status[5] not in ["ABORTED", "FINISHED", "ERROR-FAILED"]:
-            return json.dumps([
-                "WARNING",
-                "Scan must be in a finished state when setting False Positives."
-            ]).encode('utf-8')
+            # Make sure the user doesn't set something as non-FP when the
+            # parent is set as an FP.
+            if fp == "0":
+                data = dbh.scanElementSourcesDirect(id, ids)
+                for row in data:
+                    if str(row[14]) == "1":
+                        return json.dumps([
+                            "WARNING",
+                            f"Cannot unset element {id} as False Positive if a parent element is still False Positive."
+                        ]).encode('utf-8')
 
-        # Make sure the user doesn't set something as non-FP when the
-        # parent is set as an FP.
-        if fp == "0":
-            data = dbh.scanElementSourcesDirect(id, ids)
-            for row in data:
-                if str(row[14]) == "1":
-                    return json.dumps([
-                        "WARNING",
-                        f"Cannot unset element {id} as False Positive if a parent element is still False Positive."
-                    ]).encode('utf-8')
+            # Set all the children as FPs too.. it's only logical afterall, right?
+            childs = dbh.scanElementChildrenAll(id, ids)
+            allIds = ids + childs
 
-        # Set all the children as FPs too.. it's only logical afterall, right?
-        childs = dbh.scanElementChildrenAll(id, ids)
-        allIds = ids + childs
+            ret = dbh.scanResultsUpdateFP(id, allIds, fp)
+            if ret:
+                return json.dumps(["SUCCESS", ""]).encode('utf-8')
 
-        ret = dbh.scanResultsUpdateFP(id, allIds, fp)
-        if ret:
-            return json.dumps(["SUCCESS", ""]).encode('utf-8')
-
-        return json.dumps(["ERROR", "Exception encountered."]).encode('utf-8')
+            return json.dumps(["ERROR", "Exception encountered."]).encode('utf-8')
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -1274,8 +1271,8 @@ class SpiderFootWebUi:
         """
         cherrypy.response.headers['Content-Type'] = "application/json; charset=utf-8"
 
-        dbh = SpiderFootDb(self.config)
-        types = dbh.eventTypes()
+        with SpiderFootDb(self.config) as dbh:
+            types = dbh.eventTypes()
         ret = list()
 
         for r in types:
@@ -1355,21 +1352,20 @@ class SpiderFootWebUi:
         Returns:
             str: query results as JSON
         """
-        dbh = SpiderFootDb(self.config)
+        with SpiderFootDb(self.config) as dbh:
+            if not query:
+                return self.jsonify_error('400', "Invalid query.")
 
-        if not query:
-            return self.jsonify_error('400', "Invalid query.")
+            if not query.lower().startswith("select"):
+                return self.jsonify_error('400', "Non-SELECTs are unpredictable and not recommended.")
 
-        if not query.lower().startswith("select"):
-            return self.jsonify_error('400', "Non-SELECTs are unpredictable and not recommended.")
-
-        try:
-            ret = dbh.dbh.execute(query)
-            data = ret.fetchall()
-            columnNames = [c[0] for c in dbh.dbh.description]
-            return [dict(zip(columnNames, row)) for row in data]
-        except Exception as e:
-            return self.jsonify_error('500', str(e))
+            try:
+                ret = dbh.dbh.execute(query)
+                data = ret.fetchall()
+                columnNames = [c[0] for c in dbh.dbh.description]
+                return [dict(zip(columnNames, row)) for row in data]
+            except Exception as e:
+                return self.jsonify_error('500', str(e))
 
     @cherrypy.expose
     def startscan(self: 'SpiderFootWebUi', scanname: str, scantarget: str, modulelist: str, typelist: str, usecase: str) -> str:
@@ -1545,13 +1541,13 @@ class SpiderFootWebUi:
     @cherrypy.expose
     @cherrypy.tools.json_out()
     def vacuum(self):
-        dbh = SpiderFootDb(self.config)
-        try:
-            if dbh.vacuumDB():
-                return json.dumps(["SUCCESS", ""]).encode('utf-8')
-            return json.dumps(["ERROR", "Vacuuming the database failed"]).encode('utf-8')
-        except Exception as e:
-            return json.dumps(["ERROR", f"Vacuuming the database failed: {e}"]).encode('utf-8')
+        with SpiderFootDb(self.config) as dbh:
+            try:
+                if dbh.vacuumDB():
+                    return json.dumps(["SUCCESS", ""]).encode('utf-8')
+                return json.dumps(["ERROR", "Vacuuming the database failed"]).encode('utf-8')
+            except Exception as e:
+                return json.dumps(["ERROR", f"Vacuuming the database failed: {e}"]).encode('utf-8')
 
     #
     # DATA PROVIDERS
@@ -1571,13 +1567,13 @@ class SpiderFootWebUi:
         Returns:
             list: scan log
         """
-        dbh = SpiderFootDb(self.config)
-        retdata = []
+        with SpiderFootDb(self.config) as dbh:
+            retdata = []
 
-        try:
-            data = dbh.scanLogs(id, limit, rowId, reverse)
-        except Exception:
-            return retdata
+            try:
+                data = dbh.scanLogs(id, limit, rowId, reverse)
+            except Exception:
+                return retdata
 
         for row in data:
             generated = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0] / 1000))
@@ -1597,13 +1593,13 @@ class SpiderFootWebUi:
         Returns:
             list: scan errors
         """
-        dbh = SpiderFootDb(self.config)
-        retdata = []
+        with SpiderFootDb(self.config) as dbh:
+            retdata = []
 
-        try:
-            data = dbh.scanErrors(id, limit)
-        except Exception:
-            return retdata
+            try:
+                data = dbh.scanErrors(id, limit)
+            except Exception:
+                return retdata
 
         for row in data:
             generated = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0] / 1000))
@@ -1619,34 +1615,35 @@ class SpiderFootWebUi:
         Returns:
             list: scan list
         """
-        dbh = SpiderFootDb(self.config)
-        data = dbh.scanInstanceList()
         retdata = []
+        
+        with SpiderFootDb(self.config) as dbh:
+            data = dbh.scanInstanceList()
+            
+            for row in data:
+                created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[3]))
+                riskmatrix = {
+                    "HIGH": 0,
+                    "MEDIUM": 0,
+                    "LOW": 0,
+                    "INFO": 0
+                }
+                correlations = dbh.scanCorrelationSummary(row[0], by="risk")
+                if correlations:
+                    for c in correlations:
+                        riskmatrix[c[0]] = c[1]
 
-        for row in data:
-            created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[3]))
-            riskmatrix = {
-                "HIGH": 0,
-                "MEDIUM": 0,
-                "LOW": 0,
-                "INFO": 0
-            }
-            correlations = dbh.scanCorrelationSummary(row[0], by="risk")
-            if correlations:
-                for c in correlations:
-                    riskmatrix[c[0]] = c[1]
+                if row[4] == 0:
+                    started = "Not yet"
+                else:
+                    started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[4]))
 
-            if row[4] == 0:
-                started = "Not yet"
-            else:
-                started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[4]))
+                if row[5] == 0:
+                    finished = "Not yet"
+                else:
+                    finished = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[5]))
 
-            if row[5] == 0:
-                finished = "Not yet"
-            else:
-                finished = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[5]))
-
-            retdata.append([row[0], row[1], row[2], created, started, finished, row[6], row[7], riskmatrix])
+                retdata.append([row[0], row[1], row[2], created, started, finished, row[6], row[7], riskmatrix])
 
         return retdata
 
@@ -1661,27 +1658,26 @@ class SpiderFootWebUi:
         Returns:
             list: scan status
         """
-        dbh = SpiderFootDb(self.config)
-        data = dbh.scanInstanceGet(id)
+        with SpiderFootDb(self.config) as dbh:
+            data = dbh.scanInstanceGet(id)
+            if not data:
+                return []
 
-        if not data:
-            return []
-
-        created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data[2]))
-        started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data[3]))
-        ended = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data[4]))
-        riskmatrix = {
-            "HIGH": 0,
-            "MEDIUM": 0,
-            "LOW": 0,
-            "INFO": 0
-        }
-        correlations = dbh.scanCorrelationSummary(id, by="risk")
-        if correlations:
-            for c in correlations:
-                riskmatrix[c[0]] = c[1]
-
-        return [data[0], data[1], created, started, ended, data[5], riskmatrix]
+            created = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data[2]))
+            started = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data[3]))
+            ended = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(data[4]))
+            riskmatrix = {
+                "HIGH": 0,
+                "MEDIUM": 0,
+                "LOW": 0,
+                "INFO": 0
+            }
+            correlations = dbh.scanCorrelationSummary(id, by="risk")
+            if correlations:
+                for c in correlations:
+                    riskmatrix[c[0]] = c[1]
+            
+            return [data[0], data[1], created, started, ended, data[5], riskmatrix]
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -1697,17 +1693,16 @@ class SpiderFootWebUi:
         """
         retdata = []
 
-        dbh = SpiderFootDb(self.config)
+        with SpiderFootDb(self.config) as dbh:
+            try:
+                scandata = dbh.scanResultSummary(id, by)
+            except Exception:
+                return retdata
 
-        try:
-            scandata = dbh.scanResultSummary(id, by)
-        except Exception:
-            return retdata
-
-        try:
-            statusdata = dbh.scanInstanceGet(id)
-        except Exception:
-            return retdata
+            try:
+                statusdata = dbh.scanInstanceGet(id)
+            except Exception:
+                return retdata
 
         for row in scandata:
             if row[0] == "ROOT":
@@ -1730,12 +1725,11 @@ class SpiderFootWebUi:
         """
         retdata = []
 
-        dbh = SpiderFootDb(self.config)
-
-        try:
-            corrdata = dbh.scanCorrelationList(id)
-        except Exception:
-            return retdata
+        with SpiderFootDb(self.config) as dbh:
+            try:
+                corrdata = dbh.scanCorrelationList(id)
+            except Exception:
+                return retdata
 
         for row in corrdata:
             retdata.append([row[0], row[1], row[2], row[3], row[4], row[5], row[6], row[7]])
@@ -1758,15 +1752,14 @@ class SpiderFootWebUi:
         """
         retdata = []
 
-        dbh = SpiderFootDb(self.config)
+        with SpiderFootDb(self.config) as dbh:
+            if not eventType:
+                eventType = 'ALL'
 
-        if not eventType:
-            eventType = 'ALL'
-
-        try:
-            data = dbh.scanResultEvent(id, eventType, filterfp, correlationId=correlationId)
-        except Exception:
-            return retdata
+            try:
+                data = dbh.scanResultEvent(id, eventType, filterfp, correlationId=correlationId)
+            except Exception:
+                return retdata
 
         for row in data:
             lastseen = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(row[0]))
@@ -1799,13 +1792,13 @@ class SpiderFootWebUi:
         Returns:
             list: unique search results
         """
-        dbh = SpiderFootDb(self.config)
-        retdata = []
+        with SpiderFootDb(self.config) as dbh:
+            retdata = []
 
-        try:
-            data = dbh.scanResultEventUnique(id, eventType, filterfp)
-        except Exception:
-            return retdata
+            try:
+                data = dbh.scanResultEventUnique(id, eventType, filterfp)
+            except Exception:
+                return retdata
 
         for row in data:
             escaped = html.escape(row[0])
@@ -1845,12 +1838,11 @@ class SpiderFootWebUi:
         if not id:
             return self.jsonify_error('404', "No scan specified")
 
-        dbh = SpiderFootDb(self.config)
-
-        try:
-            return dbh.scanResultHistory(id)
-        except Exception:
-            return []
+        with SpiderFootDb(self.config) as dbh:
+            try:
+                return dbh.scanResultHistory(id)
+            except Exception:
+                return []
 
     @cherrypy.expose
     @cherrypy.tools.json_out()
@@ -1864,17 +1856,17 @@ class SpiderFootWebUi:
         Returns:
             dict
         """
-        dbh = SpiderFootDb(self.config)
-        pc = dict()
-        datamap = dict()
-        retdata = dict()
+        with SpiderFootDb(self.config) as dbh:
+            pc = dict()
+            datamap = dict()
+            retdata = dict()
 
-        # Get the events we will be tracing back from
-        try:
-            leafSet = dbh.scanResultEvent(id, eventType)
-            [datamap, pc] = dbh.scanElementSourcesAll(id, leafSet)
-        except Exception:
-            return retdata
+            # Get the events we will be tracing back from
+            try:
+                leafSet = dbh.scanResultEvent(id, eventType)
+                [datamap, pc] = dbh.scanElementSourcesAll(id, leafSet)
+            except Exception:
+                return retdata
 
         # Delete the ROOT key as it adds no value from a viz perspective
         del pc['ROOT']

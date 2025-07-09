@@ -1,4 +1,3 @@
-version: "3"
 
 # Basic usage:
 #     $ docker-compose up
@@ -18,14 +17,19 @@ version: "3"
 
 services:
   spiderfoot:
-    build:
-      context: ./
+    #image: swimlane/spiderfoot:4.0.0
     volumes:
       - spiderfoot-data:/var/lib/spiderfoot
-    image: spiderfoot
     container_name: spiderfoot
     ports:
-      - "5001:5001"
+      - "5002:5001"
+    environment:
+      - SPIDERFOOT_DB_TYPE=postgres
+      - SPIDERFOOT_DB_HOST=${DB_HOST:-postgres}
+      - SPIDERFOOT_DB_PORT=${DB_PORT:-5432}
+      - SPIDERFOOT_DB_USER=${DB_USER:-cyberangel}
+      - SPIDERFOOT_DB_PASSWORD=${DB_PASSWORD:-cyberangel}
+      - SPIDERFOOT_DB_NAME=spiderfoot
     restart: unless-stopped
 
 volumes:

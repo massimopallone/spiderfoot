@@ -15,27 +15,104 @@ import hashlib
 import random
 import re
 import sqlite3
+import os
 import threading
 import time
+import logging  # Import logging
 
+# Removed: log = logging.getLogger(__name__)
 
 class SpiderFootDb:
     """SpiderFoot database
 
     Attributes:
-        conn: SQLite connect() connection
-        dbh: SQLite cursor() database handle
+        conn: Database connection
+        dbh: Database handle
         dbhLock (_thread.RLock): thread lock on database handle
     """
 
     dbh = None
     conn = None
 
-    # Prevent multithread access to sqlite database
+    # Prevent multithread access to database
     dbhLock = threading.RLock()
 
-    # Queries for creating the SpiderFoot database
-    createSchemaQueries = [
+    # PostgreSQL schema queries
+    createPostgresSchemaQueries = [
+        "CREATE TABLE IF NOT EXISTS tbl_event_types ( \
+            event VARCHAR NOT NULL PRIMARY KEY, \
+            event_descr VARCHAR NOT NULL, \
+            event_raw INTEGER NOT NULL DEFAULT 0, \
+            event_type VARCHAR NOT NULL \
+        )",
+        "CREATE TABLE IF NOT EXISTS tbl_config ( \
+            scope VARCHAR NOT NULL, \
+            opt VARCHAR NOT NULL, \
+            val VARCHAR NOT NULL, \
+            PRIMARY KEY (scope, opt) \
+        )",
+        "CREATE TABLE IF NOT EXISTS tbl_scan_instance ( \
+            guid VARCHAR NOT NULL PRIMARY KEY, \
+            name VARCHAR NOT NULL, \
+            seed_target VARCHAR NOT NULL, \
+            created BIGINT DEFAULT 0, \
+            started BIGINT DEFAULT 0, \
+            ended BIGINT DEFAULT 0, \
+            status VARCHAR NOT NULL \
+        )",
+        "CREATE TABLE IF NOT EXISTS tbl_scan_log ( \
+            scan_instance_id VARCHAR NOT NULL REFERENCES tbl_scan_instance(guid) ON DELETE CASCADE, \
+            generated BIGINT NOT NULL, \
+            component VARCHAR, \
+            type VARCHAR NOT NULL, \
+            message VARCHAR \
+        )",
+        "CREATE TABLE IF NOT EXISTS tbl_scan_config ( \
+            scan_instance_id VARCHAR NOT NULL REFERENCES tbl_scan_instance(guid), \
+            component VARCHAR NOT NULL, \
+            opt VARCHAR NOT NULL, \
+            val VARCHAR NOT NULL, \
+            PRIMARY KEY (scan_instance_id, component, opt) \
+        )",
+        "CREATE TABLE IF NOT EXISTS tbl_scan_results ( \
+            scan_instance_id VARCHAR NOT NULL REFERENCES tbl_scan_instance(guid), \
+            hash VARCHAR NOT NULL, \
+            type VARCHAR NOT NULL REFERENCES tbl_event_types(event), \
+            generated BIGINT NOT NULL, \
+            confidence INTEGER NOT NULL DEFAULT 100, \
+            visibility INTEGER NOT NULL DEFAULT 100, \
+            risk INTEGER NOT NULL DEFAULT 0, \
+            module VARCHAR NOT NULL, \
+            data VARCHAR, \
+            false_positive INTEGER NOT NULL DEFAULT 0, \
+            source_event_hash VARCHAR DEFAULT 'ROOT' \
+        )",
+        "CREATE TABLE IF NOT EXISTS tbl_scan_correlation_results ( \
+            id VARCHAR NOT NULL PRIMARY KEY, \
+            scan_instance_id VARCHAR NOT NULL REFERENCES tbl_scan_instance(guid), \
+            title VARCHAR NOT NULL, \
+            rule_risk VARCHAR NOT NULL, \
+            rule_id VARCHAR NOT NULL, \
+            rule_name VARCHAR NOT NULL, \
+            rule_descr VARCHAR NOT NULL, \
+            rule_logic VARCHAR NOT NULL \
+        )",
+        "CREATE TABLE IF NOT EXISTS tbl_scan_correlation_results_events ( \
+            correlation_id VARCHAR NOT NULL REFERENCES tbl_scan_correlation_results(id), \
+            event_hash VARCHAR NOT NULL REFERENCES tbl_scan_results(hash) \
+        )",
+        "CREATE INDEX IF NOT EXISTS idx_scan_results_id ON tbl_scan_results (scan_instance_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scan_results_type ON tbl_scan_results (scan_instance_id, type)",
+        "CREATE INDEX IF NOT EXISTS idx_scan_results_hash ON tbl_scan_results (scan_instance_id, hash)",
+        "CREATE INDEX IF NOT EXISTS idx_scan_results_module ON tbl_scan_results(scan_instance_id, module)",
+        "CREATE INDEX IF NOT EXISTS idx_scan_results_srchash ON tbl_scan_results (scan_instance_id, source_event_hash)",
+        "CREATE INDEX IF NOT EXISTS idx_scan_logs ON tbl_scan_log (scan_instance_id)",
+        "CREATE INDEX IF NOT EXISTS idx_scan_correlation ON tbl_scan_correlation_results (scan_instance_id, id)",
+        "CREATE INDEX IF NOT EXISTS idx_scan_correlation_events ON tbl_scan_correlation_results_events (correlation_id)"
+    ]
+
+    # SQLite schema queries
+    createSQLiteSchemaQueries = [
         "PRAGMA journal_mode=WAL",
         "CREATE TABLE tbl_event_types ( \
             event       VARCHAR NOT NULL PRIMARY KEY, \
@@ -59,7 +136,7 @@ class SpiderFootDb:
             status      VARCHAR NOT NULL \
         )",
         "CREATE TABLE tbl_scan_log ( \
-            scan_instance_id    VARCHAR NOT NULL REFERENCES tbl_scan_instance(guid), \
+            scan_instance_id    VARCHAR NOT NULL REFERENCES tbl_scan_instance(guid) ON DELETE CASCADE, \
             generated           INT NOT NULL, \
             component           VARCHAR, \
             type                VARCHAR NOT NULL, \
@@ -284,14 +361,16 @@ class SpiderFootDb:
     ]
 
     def __init__(self, opts: dict, init: bool = False) -> None:
-        """Initialize database and create handle to the SQLite database file.
+        """Initialize database and create handle to the database file.
         Creates the database file if it does not exist.
         Creates database schema if it does not exist.
 
         Args:
-            opts (dict): must specify the database file path in the '__database' key
+            opts (dict): must specify the database settings:
+                          - SQLite: '__database' key with file path
+                          - PostgreSQL: 'db_type', 'db_host', 'db_port', 'db_user', 'db_password', 'db_name'
             init (bool): initialise the database schema.
-                         if the database file does not exist this option will be ignored.
+                         if the database doesn't exist this option will be ignored.
 
         Raises:
             TypeError: arg type was invalid
@@ -303,97 +382,246 @@ class SpiderFootDb:
             raise TypeError(f"opts is {type(opts)}; expected dict()") from None
         if not opts:
             raise ValueError("opts is empty") from None
-        if not opts.get('__database'):
-            raise ValueError("opts['__database'] is empty") from None
 
-        database_path = opts['__database']
+        self.db_type = opts.get('db_type', 'sqlite')
+        logging.info(f"Attempting to initialize database with type: {self.db_type}") # Use logging directly
 
-        # create database directory
-        Path(database_path).parent.mkdir(exist_ok=True, parents=True)
-
-        # connect() will create the database file if it doesn't exist, but
-        # at least we can use this opportunity to ensure we have permissions to
-        # read and write to such a file.
-        try:
-            dbh = sqlite3.connect(database_path)
-        except Exception as e:
-            raise IOError(f"Error connecting to internal database {database_path}") from e
-
-        if dbh is None:
-            raise IOError(f"Could not connect to internal database, and could not create {database_path}") from None
-
-        dbh.text_factory = str
-
-        self.conn = dbh
-        self.dbh = dbh.cursor()
-
-        def __dbregex__(qry: str, data: str) -> bool:
-            """SQLite doesn't support regex queries, so we create
-            a custom function to do so.
-
-            Args:
-                qry (str): TBD
-                data (str): TBD
-
-            Returns:
-                bool: matches
-            """
-
+        # PostgreSQL connection
+        if self.db_type == 'postgres':
+            logging.info("PostgreSQL configuration detected. Attempting connection...") # Use logging directly
             try:
-                rx = re.compile(qry, re.IGNORECASE | re.DOTALL)
-                ret = rx.match(data)
-            except Exception:
-                return False
-            return ret is not None
+                import psycopg2
+                import psycopg2.extras
 
-        # Now we actually check to ensure the database file has the schema set
-        # up correctly.
+                # Check if all required PostgreSQL settings are provided
+                required_params = ['db_host', 'db_port', 'db_user', 'db_password', 'db_name']
+                missing_params = [param for param in required_params if param not in opts]
+                if missing_params:
+                    logging.error(f"Missing required PostgreSQL parameters: {', '.join(missing_params)}") # Use logging directly
+                    raise ValueError(f"Missing required PostgreSQL parameters: {', '.join(missing_params)}")
+
+                # Connect to PostgreSQL
+                db_host = opts.get('db_host')
+                db_port = opts.get('db_port', 5432)
+                db_user = opts.get('db_user')
+                db_password = opts.get('db_password')
+                db_name = opts.get('db_name')
+
+                conn_string = f"host={db_host} port={db_port} dbname={db_name} user={db_user} password={db_password}"
+                logging.info(f"Connecting to PostgreSQL with connection string: host={db_host} port={db_port} dbname={db_name} user={db_user} password=***") # Use logging directly
+                self.conn = psycopg2.connect(conn_string)
+                self.dbh = self.conn.cursor()
+                logging.info("Successfully connected to PostgreSQL.") # Use logging directly
+
+                # Check if tables exist, create if necessary
+                self._check_postgres_schema(init)
+
+                # Add regex function for PostgreSQL
+                self._add_postgres_regex_function()
+
+            except ImportError:
+                logging.error("PostgreSQL support requires psycopg2 module. Install with pip: pip install psycopg2-binary", exc_info=True) # Use logging directly
+                raise ImportError("PostgreSQL support requires psycopg2 module. Install with pip: pip install psycopg2-binary")
+            except Exception as e:
+                logging.error(f"Error connecting to PostgreSQL database: {e}", exc_info=True) # Use logging directly
+                # Decide if we should fallback or raise
+                # For now, let's raise to make the error visible
+                raise IOError(f"Error connecting to PostgreSQL database: {e}") from e
+
+        # SQLite connection (default)
+        else:
+            logging.info("SQLite configuration detected or no specific DB type provided. Using SQLite.") # Use logging directly
+            if not opts.get('__database'):
+                 logging.error("SQLite database path ('__database') not provided in options.") # Use logging directly
+                 raise ValueError("opts['__database'] is empty") from None
+
+            database_path = opts['__database']
+            logging.info(f"Using SQLite database at path: {database_path}") # Use logging directly
+
+            # create database directory
+            Path(database_path).parent.mkdir(exist_ok=True, parents=True)
+
+            # connect() will create the database file if it doesn't exist, but
+            # at least we can use this opportunity to ensure we have permissions to
+            # read and write to such a file.
+            try:
+                dbh = sqlite3.connect(database_path)
+                logging.info("Successfully connected to SQLite database.") # Use logging directly
+            except Exception as e:
+                logging.error(f"Error connecting to internal database {database_path}: {e}", exc_info=True) # Use logging directly
+                raise IOError(f"Error connecting to internal database {database_path}") from e
+
+            dbh.text_factory = str
+
+            self.conn = dbh
+            self.dbh = dbh.cursor()
+
+            def __dbregex__(qry: str, data: str) -> bool:
+                """SQLite doesn't support regex queries, so we create
+                a custom function to do so.
+
+                Args:
+                    qry (str): TBD
+                    data (str): TBD
+
+                Returns:
+                    bool: matches
+                """
+
+                try:
+                    rx = re.compile(qry, re.IGNORECASE | re.DOTALL)
+                    ret = rx.match(data)
+                except Exception:
+                    return False
+                return ret is not None
+
+            # Now we actually check to ensure the database file has the schema set
+            # up correctly.
+            with self.dbhLock:
+                try:
+                    self.dbh.execute('SELECT COUNT(*) FROM tbl_scan_config')
+                    self.conn.create_function("REGEXP", 2, __dbregex__)
+                except sqlite3.Error:
+                    init = True
+                    try:
+                        self.create()
+                    except Exception as e:
+                        raise IOError("Tried to set up the SpiderFoot database schema, but failed") from e
+
+                # For users with pre 4.0 databases, add the correlation
+                # tables + indexes if they don't exist.
+                try:
+                    self.dbh.execute("SELECT COUNT(*) FROM tbl_scan_correlation_results")
+                except sqlite3.Error:
+                    try:
+                        for query in self.createSQLiteSchemaQueries:
+                            if "correlation" in query:
+                                self.dbh.execute(query)
+                        self.conn.commit()
+                    except sqlite3.Error:
+                        raise IOError("Looks like you are running a pre-4.0 database. Unfortunately "
+                                    "SpiderFoot wasn't able to migrate you, so you'll need to delete "
+                                    "your SpiderFoot database in order to proceed.") from None
+
+                if init:
+                    self._populate_event_types()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+    def _convert_placeholders(self, query):
+        if self.db_type == 'postgres':
+            # Sostituisci solo i placeholder ? che non sono tra apici
+            # Semplice sostituzione sequenziale
+            parts = query.split('?')
+            if len(parts) == 1:
+                return query
+            return '%s'.join(parts)
+        return query
+
+    def _execute(self, query, params=None):
+        """Execute a query with proper error handling and connection state tracking.
+        
+        Args:
+            query (str): The SQL query to execute
+            params (tuple, optional): Query parameters
+
+        Returns:
+            cursor: Database cursor with query results
+            
+        Note: This does not commit transactions automatically.
+        """
+        q = self._convert_placeholders(query)
+        try:
+            if params is not None:
+                return self.dbh.execute(q, params)
+            else:
+                return self.dbh.execute(q)
+        except Exception as e:
+            if "cursor already closed" in str(e) or "connection already closed" in str(e):
+                self.log.error(f"Database error: {e}. Attempting to reconnect...")
+                # Here we would implement reconnection logic if needed
+                raise
+            raise
+
+    def _executemany(self, query, seq_of_params):
+        q = self._convert_placeholders(query)
+        return self.dbh.executemany(q, seq_of_params)
+
+    def _check_postgres_schema(self, init: bool) -> None:
+        """Check if PostgreSQL schema exists, create if necessary
+
+        Args:
+            init (bool): Initialize the schema
+
+        Raises:
+            IOError: database I/O failed
+        """
         with self.dbhLock:
             try:
-                self.dbh.execute('SELECT COUNT(*) FROM tbl_scan_config')
-                self.conn.create_function("REGEXP", 2, __dbregex__)
-            except sqlite3.Error:
-                init = True
-                try:
+                # Check if the table exists
+                self.dbh.execute("SELECT to_regclass('public.tbl_scan_config')")
+                table_exists = self.dbh.fetchone()[0]
+                logging.info(f"Checking PostgreSQL schema. Table 'tbl_scan_config' exists: {table_exists is not None}") # Use logging directly
+
+                if table_exists is None or init:
+                    logging.info("PostgreSQL schema not found or init requested. Creating schema...") # Use logging directly
                     self.create()
-                except Exception as e:
-                    raise IOError("Tried to set up the SpiderFoot database schema, but failed") from e
 
-            # For users with pre 4.0 databases, add the correlation
-            # tables + indexes if they don't exist.
-            try:
-                self.dbh.execute("SELECT COUNT(*) FROM tbl_scan_correlation_results")
-            except sqlite3.Error:
-                try:
-                    for query in self.createSchemaQueries:
-                        if "correlation" in query:
-                            self.dbh.execute(query)
-                        self.conn.commit()
-                except sqlite3.Error:
-                    raise IOError("Looks like you are running a pre-4.0 database. Unfortunately "
-                                  "SpiderFoot wasn't able to migrate you, so you'll need to delete "
-                                  "your SpiderFoot database in order to proceed.") from None
+                # Check for correlation tables even if table exists
+                self.dbh.execute("SELECT to_regclass('public.tbl_scan_correlation_results')")
+                correlation_exists = self.dbh.fetchone()[0]
+                logging.info(f"Checking PostgreSQL schema. Table 'tbl_scan_correlation_results' exists: {correlation_exists is not None}") # Use logging directly
 
-            if init:
-                for row in self.eventDetails:
-                    event = row[0]
-                    event_descr = row[1]
-                    event_raw = row[2]
-                    event_type = row[3]
-                    qry = "INSERT INTO tbl_event_types (event, event_descr, event_raw, event_type) VALUES (?, ?, ?, ?)"
-
+                if correlation_exists is None:
+                    logging.info("Correlation tables not found. Creating them...") # Use logging directly
                     try:
-                        self.dbh.execute(qry, (
-                            event, event_descr, event_raw, event_type
-                        ))
+                        for query in self.createPostgresSchemaQueries:
+                            if "correlation" in query:
+                                self.dbh.execute(query)
                         self.conn.commit()
-                    except Exception:
-                        continue
-                self.conn.commit()
+                        logging.info("Correlation tables created successfully.") # Use logging directly
+                    except Exception as e:
+                        logging.error(f"Failed to create correlation tables: {e}", exc_info=True) # Use logging directly
+                        raise IOError(f"Failed to create correlation tables: {e}") from e
+            except Exception as e:
+                logging.error(f"Error checking PostgreSQL schema: {e}", exc_info=True) # Use logging directly
+                raise IOError(f"Error checking PostgreSQL schema: {e}") from e
 
-    #
-    # Back-end database operations
-    #
+    def _add_postgres_regex_function(self) -> None:
+        """Add regex function support for PostgreSQL.
+        In PostgreSQL we can use the built-in '~*' operator for regex matching.
+        """
+        pass  # PostgreSQL has built-in regex support
+
+    def _populate_event_types(self) -> None:
+        """Populate event types table.
+
+        Raises:
+            IOError: database I/O failed
+        """
+        for row in self.eventDetails:
+            event = row[0]
+            event_descr = row[1]
+            event_raw = row[2]
+            event_type = row[3]
+            
+            if self.db_type == 'postgres':
+                qry = "INSERT INTO tbl_event_types (event, event_descr, event_raw, event_type) VALUES (%s, %s, %s, %s) ON CONFLICT (event) DO NOTHING"
+            else:
+                qry = "INSERT INTO tbl_event_types (event, event_descr, event_raw, event_type) VALUES (?, ?, ?, ?)"
+
+            try:
+                self._execute(qry, (
+                    event, event_descr, event_raw, event_type
+                ))
+                self.conn.commit()
+            except Exception:
+                continue
+            self.conn.commit()
 
     def create(self) -> None:
         """Create the database schema.
@@ -401,31 +629,50 @@ class SpiderFootDb:
         Raises:
             IOError: database I/O failed
         """
-
         with self.dbhLock:
             try:
-                for qry in self.createSchemaQueries:
-                    self.dbh.execute(qry)
-                self.conn.commit()
-                for row in self.eventDetails:
-                    event = row[0]
-                    event_descr = row[1]
-                    event_raw = row[2]
-                    event_type = row[3]
-                    qry = "INSERT INTO tbl_event_types (event, event_descr, event_raw, event_type) VALUES (?, ?, ?, ?)"
-
-                    self.dbh.execute(qry, (
-                        event, event_descr, event_raw, event_type
-                    ))
-                self.conn.commit()
-            except sqlite3.Error as e:
-                raise IOError("SQL error encountered when setting up database") from e
+                if self.db_type == 'postgres':
+                    schema_queries = self.createPostgresSchemaQueries
+                    # Execute each query to create the schema
+                    for qry in schema_queries:
+                        self._execute(qry)
+                    self.conn.commit()
+                else:
+                    schema_queries = self.createSQLiteSchemaQueries
+                    # Execute each query to create the schema
+                    for qry in schema_queries:
+                        self._execute(qry)
+                    self.conn.commit()
+                
+                # Populate event types
+                self._populate_event_types()
+                
+            except Exception as e:
+                raise IOError(f"Error encountered when setting up database: {e}") from e
 
     def close(self) -> None:
         """Close the database handle."""
-
         with self.dbhLock:
-            self.dbh.close()
+            try:
+                if self.dbh:
+                    self.dbh.close()
+                if self.conn:
+                    self.conn.close()
+            except Exception:
+                pass
+
+    def commit(self) -> None:
+        """Commit any pending transaction to the database.
+        
+        This method should be called after operations that modify the database
+        when not using the context manager or when a transaction needs to be
+        committed before the context manager exits.
+        """
+        if self.conn:
+            try:
+                self.conn.commit()
+            except Exception as e:
+                self.log.error(f"Error committing transaction: {e}")
 
     def vacuumDB(self) -> None:
         """Vacuum the database. Clears unused database file pages.
@@ -438,7 +685,7 @@ class SpiderFootDb:
         """
         with self.dbhLock:
             try:
-                self.dbh.execute("VACUUM")
+                self._execute("VACUUM")
                 self.conn.commit()
                 return True
             except sqlite3.Error as e:
@@ -490,10 +737,10 @@ class SpiderFootDb:
 
         qvars = list()
         qry = "SELECT ROUND(c.generated) AS generated, c.data, \
-            s.data as 'source_data', \
+            s.data as source_data, \
             c.module, c.type, c.confidence, c.visibility, c.risk, c.hash, \
             c.source_event_hash, t.event_descr, t.event_type, c.scan_instance_id, \
-            c.false_positive as 'fp', s.false_positive as 'parent_fp' \
+            c.false_positive as fp, s.false_positive as parent_fp \
             FROM tbl_scan_results c, tbl_scan_results s, tbl_event_types t \
             WHERE s.scan_instance_id = c.scan_instance_id AND \
             t.event = c.type AND c.source_event_hash = s.hash "
@@ -502,20 +749,33 @@ class SpiderFootDb:
             qry += " AND c.false_positive <> 1 "
 
         if criteria.get('scan_id') is not None:
-            qry += "AND c.scan_instance_id = ? "
+            if self.db_type == 'postgres':
+                qry += "AND c.scan_instance_id = %s "
+            else:
+                qry += "AND c.scan_instance_id = ? "
             qvars.append(criteria['scan_id'])
 
         if criteria.get('type') is not None:
-            qry += " AND c.type = ? "
+            if self.db_type == 'postgres':
+                qry += " AND c.type = %s "
+            else:
+                qry += " AND c.type = ? "
             qvars.append(criteria['type'])
 
         if criteria.get('value') is not None:
-            qry += " AND (c.data LIKE ? OR s.data LIKE ?) "
+            if self.db_type == 'postgres':
+                qry += " AND (c.data LIKE %s OR s.data LIKE %s) "
+            else:
+                qry += " AND (c.data LIKE ? OR s.data LIKE ?) "
             qvars.append(criteria['value'])
             qvars.append(criteria['value'])
 
         if criteria.get('regex') is not None:
-            qry += " AND (c.data REGEXP ? OR s.data REGEXP ?) "
+            if self.db_type == 'postgres':
+                # In PostgreSQL, we use ~* for case-insensitive regex matching
+                qry += " AND (c.data ~* %s OR s.data ~* %s) "
+            else:
+                qry += " AND (c.data REGEXP ? OR s.data REGEXP ?) "
             qvars.append(criteria['regex'])
             qvars.append(criteria['regex'])
 
@@ -523,10 +783,10 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
-            except sqlite3.Error as e:
-                raise IOError("SQL error encountered when fetching search results") from e
+            except Exception as e:
+                raise IOError(f"Error encountered when fetching search results: {e}") from e
 
     def eventTypes(self) -> list:
         """Get event types.
@@ -541,7 +801,7 @@ class SpiderFootDb:
         qry = "SELECT event_descr, event, event_raw, event_type FROM tbl_event_types"
         with self.dbhLock:
             try:
-                self.dbh.execute(qry)
+                self._execute(qry)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when retrieving event types") from e
@@ -584,7 +844,7 @@ class SpiderFootDb:
 
             with self.dbhLock:
                 try:
-                    self.dbh.executemany(qry, inserts)
+                    self._executemany(qry, inserts)
                     self.conn.commit()
                 except sqlite3.Error as e:
                     if "locked" not in e.args[0] and "thread" not in e.args[0]:
@@ -627,7 +887,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, (
+                self._execute(qry, (
                     instanceId, time.time() * 1000, component, classification, message
                 ))
                 self.conn.commit()
@@ -635,7 +895,7 @@ class SpiderFootDb:
                 if "locked" not in e.args[0] and "thread" not in e.args[0]:
                     raise IOError("Unable to log scan event in database") from e
                 # print("[warning] Couldn't log due to SQLite limitations. You can probably ignore this.")
-                # log.critical(f"Unable to log event in DB due to lock: {e.args[0]}")
+                # logging.critical(f"Unable to log event in DB due to lock: {e.args[0]}")
                 pass
 
     def scanInstanceCreate(self, instanceId: str, scanName: str, scanTarget: str) -> None:
@@ -666,7 +926,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, (
+                self._execute(qry, (
                     instanceId, scanName, scanTarget, time.time() * 1000, 'CREATED'
                 ))
                 self.conn.commit()
@@ -711,7 +971,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 self.conn.commit()
             except sqlite3.Error:
                 raise IOError("Unable to set information for the scan instance.") from None
@@ -740,7 +1000,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchone()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when retrieving scan instance") from e
@@ -794,7 +1054,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when fetching result summary") from e
@@ -825,9 +1085,10 @@ class SpiderFootDb:
             raise ValueError(f"Invalid filter by value: {by}") from None
 
         if by == "risk":
-            qry = "SELECT rule_risk, count(*) AS total FROM \
+            # Compatibilità PostgreSQL: rule_id deve essere in SELECT e GROUP BY
+            qry = "SELECT rule_risk, rule_id, count(*) AS total FROM \
                 tbl_scan_correlation_results \
-                WHERE scan_instance_id = ? GROUP BY rule_risk ORDER BY rule_id"
+                WHERE scan_instance_id = ? GROUP BY rule_risk, rule_id ORDER BY rule_id"
 
         if by == "rule":
             qry = "SELECT rule_id, rule_name, rule_risk, rule_descr, \
@@ -839,7 +1100,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when fetching correlation summary") from e
@@ -871,7 +1132,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when fetching correlation list") from e
@@ -969,7 +1230,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when fetching result events") from e
@@ -1011,7 +1272,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when fetching unique result events") from e
@@ -1057,7 +1318,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when fetching scan logs") from e
@@ -1094,7 +1355,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when fetching scan errors") from e
@@ -1124,10 +1385,10 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry1, qvars)
-                self.dbh.execute(qry2, qvars)
-                self.dbh.execute(qry3, qvars)
-                self.dbh.execute(qry4, qvars)
+                self._execute(qry1, qvars)
+                self._execute(qry2, qvars)
+                self._execute(qry3, qvars)
+                self._execute(qry4, qvars)
                 self.conn.commit()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when deleting scan") from e
@@ -1162,7 +1423,7 @@ class SpiderFootDb:
                     scan_instance_id = ? AND hash = ?"
                 qvars = [fpFlag, instanceId, resultHash]
                 try:
-                    self.dbh.execute(qry, qvars)
+                    self._execute(qry, qvars)
                 except sqlite3.Error as e:
                     raise IOError("SQL error encountered when updating false-positive") from e
 
@@ -1187,13 +1448,15 @@ class SpiderFootDb:
             ValueError: arg value was invalid
             IOError: database I/O failed
         """
-
         if not isinstance(optMap, dict):
             raise TypeError(f"optMap is {type(optMap)}; expected dict()") from None
         if not optMap:
             raise ValueError("optMap is empty") from None
 
-        qry = "REPLACE INTO tbl_config (scope, opt, val) VALUES (?, ?, ?)"
+        if getattr(self, 'db_type', None) == 'postgres':
+            qry = "INSERT INTO tbl_config (scope, opt, val) VALUES (%s, %s, %s) ON CONFLICT (scope, opt) DO UPDATE SET val = EXCLUDED.val"
+        else:
+            qry = "REPLACE INTO tbl_config (scope, opt, val) VALUES (?, ?, ?)"
 
         with self.dbhLock:
             for opt in list(optMap.keys()):
@@ -1206,13 +1469,13 @@ class SpiderFootDb:
                     qvals = ["GLOBAL", opt, optMap[opt]]
 
                 try:
-                    self.dbh.execute(qry, qvals)
-                except sqlite3.Error as e:
+                    self._execute(qry, qvals)
+                except Exception as e:
                     raise IOError("SQL error encountered when storing config, aborting") from e
 
             try:
                 self.conn.commit()
-            except sqlite3.Error as e:
+            except Exception as e:
                 raise IOError("SQL error encountered when storing config, aborting") from e
 
         return True
@@ -1233,7 +1496,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry)
+                self._execute(qry)
                 for [scope, opt, val] in self.dbh.fetchall():
                     if scope == "GLOBAL":
                         retval[opt] = val
@@ -1256,7 +1519,7 @@ class SpiderFootDb:
         qry = "DELETE from tbl_config"
         with self.dbhLock:
             try:
-                self.dbh.execute(qry)
+                self._execute(qry)
                 self.conn.commit()
             except sqlite3.Error as e:
                 raise IOError("Unable to clear configuration from the database") from e
@@ -1265,8 +1528,6 @@ class SpiderFootDb:
         """Store a configuration value for a scan.
 
         Args:
-            scan_id (int): scan instance ID
-            optMap (dict): config options
 
         Raises:
             TypeError: arg type was invalid
@@ -1279,7 +1540,14 @@ class SpiderFootDb:
         if not optMap:
             raise ValueError("optMap is empty") from None
 
-        qry = "REPLACE INTO tbl_scan_config \
+        if self.db_type == 'postgres':
+            qry = (
+                "INSERT INTO tbl_scan_config (scan_instance_id, component, opt, val) "
+                "VALUES (?, ?, ?, ?) "
+                "ON CONFLICT (scan_instance_id, component, opt) DO UPDATE SET val = EXCLUDED.val"
+            )
+        else:
+            qry = "REPLACE INTO tbl_scan_config \
                 (scan_instance_id, component, opt, val) VALUES (?, ?, ?, ?)"
 
         with self.dbhLock:
@@ -1293,7 +1561,7 @@ class SpiderFootDb:
                     qvals = [scan_id, "GLOBAL", opt, optMap[opt]]
 
                 try:
-                    self.dbh.execute(qry, qvals)
+                    self._execute(qry, qvals)
                 except sqlite3.Error as e:
                     raise IOError("SQL error encountered when storing config, aborting") from e
 
@@ -1327,7 +1595,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 for [component, opt, val] in self.dbh.fetchall():
                     if component == "GLOBAL":
                         retval[opt] = val
@@ -1430,7 +1698,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvals)
+                self._execute(qry, qvals)
                 self.conn.commit()
             except sqlite3.Error as e:
                 raise IOError(f"SQL error encountered when storing event data ({self.dbh})") from e
@@ -1461,7 +1729,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry)
+                self._execute(qry)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when fetching scan list") from e
@@ -1490,7 +1758,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError(f"SQL error encountered when fetching history for scan {instanceId}") from e
@@ -1526,25 +1794,38 @@ class SpiderFootDb:
 
         # the output of this needs to be aligned with scanResultEvent,
         # as other functions call both expecting the same output.
-        qry = "SELECT ROUND(c.generated) AS generated, c.data, \
-            s.data as 'source_data', \
-            c.module, c.type, c.confidence, c.visibility, c.risk, c.hash, \
-            c.source_event_hash, t.event_descr, t.event_type, s.scan_instance_id, \
-            c.false_positive as 'fp', s.false_positive as 'parent_fp', \
-            s.type, s.module, st.event_type as 'source_entity_type' \
-            FROM tbl_scan_results c, tbl_scan_results s, tbl_event_types t, \
-            tbl_event_types st \
-            WHERE c.scan_instance_id = ? AND c.source_event_hash = s.hash AND \
-            s.scan_instance_id = c.scan_instance_id AND st.event = s.type AND \
-            t.event = c.type AND c.hash in ('%s')" % "','".join(hashIds)
+        if self.db_type == 'postgres':
+            qry = "SELECT ROUND(c.generated) AS generated, c.data, \
+                s.data as source_data, \
+                c.module, c.type, c.confidence, c.visibility, c.risk, c.hash, \
+                c.source_event_hash, t.event_descr, t.event_type, s.scan_instance_id, \
+                c.false_positive as fp, s.false_positive as parent_fp, \
+                s.type, s.module, st.event_type as source_entity_type \
+                FROM tbl_scan_results c, tbl_scan_results s, tbl_event_types t, \
+                tbl_event_types st \
+                WHERE c.scan_instance_id = %s AND c.source_event_hash = s.hash AND \
+                s.scan_instance_id = c.scan_instance_id AND st.event = s.type AND \
+                t.event = c.type AND c.hash in ('" + "','".join(hashIds) + "')"
+        else:
+            qry = "SELECT ROUND(c.generated) AS generated, c.data, \
+                s.data as 'source_data', \
+                c.module, c.type, c.confidence, c.visibility, c.risk, c.hash, \
+                c.source_event_hash, t.event_descr, t.event_type, s.scan_instance_id, \
+                c.false_positive as 'fp', s.false_positive as 'parent_fp', \
+                s.type, s.module, st.event_type as 'source_entity_type' \
+                FROM tbl_scan_results c, tbl_scan_results s, tbl_event_types t, \
+                tbl_event_types st \
+                WHERE c.scan_instance_id = ? AND c.source_event_hash = s.hash AND \
+                s.scan_instance_id = c.scan_instance_id AND st.event = s.type AND \
+                t.event = c.type AND c.hash in ('" + "','".join(hashIds) + "')"
         qvars = [instanceId]
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
-            except sqlite3.Error as e:
-                raise IOError("SQL error encountered when getting source element IDs") from e
+            except Exception as e:
+                raise IOError(f"SQL error encountered when getting source element IDs: {e}") from e
 
     def scanElementChildrenDirect(self, instanceId: str, elementIdList: list) -> list:
         """Get the child IDs, types and data for a set of IDs.
@@ -1590,7 +1871,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, qvars)
+                self._execute(qry, qvars)
                 return self.dbh.fetchall()
             except sqlite3.Error as e:
                 raise IOError("SQL error encountered when getting child element IDs") from e
@@ -1777,7 +2058,7 @@ class SpiderFootDb:
 
         with self.dbhLock:
             try:
-                self.dbh.execute(qry, (
+                self._execute(qry, (
                     uniqueId, instanceId, correlationTitle, ruleName, ruleDescr, ruleRisk, ruleId, ruleYaml
                 ))
                 self.conn.commit()
@@ -1785,16 +2066,26 @@ class SpiderFootDb:
                 raise IOError("Unable to create correlation result in database") from e
 
         # Map events to the correlation result
-        qry = "INSERT INTO tbl_scan_correlation_results_events \
-            (correlation_id, event_hash) \
-            VALUES (?, ?)"
+        if self.db_type == 'postgres':
+            qry = "INSERT INTO tbl_scan_correlation_results_events \
+                (correlation_id, event_hash, scan_instance_id) \
+                VALUES (?, ?, ?)"
+        else:
+            qry = "INSERT INTO tbl_scan_correlation_results_events \
+                (correlation_id, event_hash) \
+                VALUES (?, ?)"
 
         with self.dbhLock:
             for eventHash in eventHashes:
                 try:
-                    self.dbh.execute(qry, (
-                        uniqueId, eventHash
-                    ))
+                    if self.db_type == 'postgres':
+                        self._execute(qry, (
+                            uniqueId, eventHash, instanceId
+                        ))
+                    else:
+                        self._execute(qry, (
+                            uniqueId, eventHash
+                        ))
                     self.conn.commit()
                 except sqlite3.Error as e:
                     raise IOError("Unable to create correlation result in database") from e
